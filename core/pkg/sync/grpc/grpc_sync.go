@@ -31,6 +31,11 @@ const (
 	backOffLimit         = 3
 	backOffBase          = 4
 	constantBackOffDelay = 60
+
+	// defaultFirstPayloadTimeout bounds how long an opened stream may stay silent before its first payload. A stream
+	// can open without error and then never deliver anything (a wedged connection through the mesh or load balancer);
+	// without this bound stream.Recv() blocks forever and the retry loop never runs.
+	defaultFirstPayloadTimeout = 10 * time.Second
 )
 
 // type aliases for interfaces required by this component - needed for mock generation with gomock
@@ -54,10 +59,14 @@ type Sync struct {
 	MaxMsgSize              int
 	IncrementalUpdates      bool
 	Headers                 map[string]string
+	// FirstPayloadTimeout overrides defaultFirstPayloadTimeout when positive.
+	FirstPayloadTimeout time.Duration
 
 	client            FlagSyncServiceClient
 	ready             atomic.Bool
 	disconnectedSince atomic.Pointer[time.Time]
+	// payloads counts payloads received from any stream; the first-payload watchdog compares against it.
+	payloads atomic.Uint64
 }
 
 func (g *Sync) Init(_ context.Context) error {
@@ -139,43 +148,66 @@ func (g *Sync) Sync(ctx context.Context, dataSync chan<- sync.DataSync) error {
 	// back off as a dropped stream instead of ending the process: exiting only restarts the container into the
 	// same condition.
 	g.Logger.Debug(fmt.Sprintf("initial stream connection to %s", g.URI))
-	syncClient, err := g.client.SyncFlags(g.contextWithHeaders(ctx), &v1.SyncFlagsRequest{ProviderId: g.ProviderID, Selector: g.Selector})
+	syncClient, stop, err := g.openStream(ctx)
 	if err != nil {
 		g.Logger.Warn(fmt.Sprintf("unable to sync flags from %s, retrying: %s", g.URI, err.Error()))
 		var ok bool
-		syncClient, ok = g.connectWithRetry(ctx)
+		syncClient, stop, ok = g.connectWithRetry(ctx)
 		if !ok {
 			return nil
 		}
 	}
 
-	g.Logger.Debug(fmt.Sprintf("watching %s for changes", g.URI))
-
-	// Initial stream listening. Error will be logged and continue and retry connection establishment
-	err = g.handleFlagSync(syncClient, dataSync)
-	if err == nil {
-		// This should not happen as handleFlagSync expects to return with an error
-		return nil
-	}
-
-	g.Logger.Warn(fmt.Sprintf("error with stream listener: %s", err.Error()))
-	g.notifyStale(ctx, dataSync)
-
-	// retry connection establishment
 	for {
-		syncClient, ok := g.connectWithRetry(ctx)
+		g.Logger.Debug(fmt.Sprintf("watching %s for changes", g.URI))
+		err = g.handleFlagSync(syncClient, dataSync)
+		stop()
+		if err == nil {
+			// This should not happen as handleFlagSync expects to return with an error
+			return nil
+		}
+		g.Logger.Warn(fmt.Sprintf("error with stream listener: %s", err.Error()))
+		g.notifyStale(ctx, dataSync)
+
+		var ok bool
+		syncClient, stop, ok = g.connectWithRetry(ctx)
 		if !ok {
 			// We shall exit
 			return nil
 		}
-
-		err = g.handleFlagSync(syncClient, dataSync)
-		if err != nil {
-			g.Logger.Warn(fmt.Sprintf("error with stream listener: %s", err.Error()))
-			g.notifyStale(ctx, dataSync)
-			continue
-		}
 	}
+}
+
+func (g *Sync) firstPayloadTimeout() time.Duration {
+	if g.FirstPayloadTimeout > 0 {
+		return g.FirstPayloadTimeout
+	}
+	return defaultFirstPayloadTimeout
+}
+
+// openStream opens a SyncFlags stream under its own context and arms a watchdog that cancels the stream if it
+// delivers no payload within firstPayloadTimeout. Cancelling makes the blocked Recv return an error, so the caller
+// falls through to connectWithRetry. The returned stop func releases the stream and must be called once it ends.
+func (g *Sync) openStream(ctx context.Context) (syncv1grpc.FlagSyncService_SyncFlagsClient, func(), error) {
+	streamCtx, cancel := context.WithCancel(g.contextWithHeaders(ctx))
+	syncClient, err := g.client.SyncFlags(streamCtx, &v1.SyncFlagsRequest{ProviderId: g.ProviderID, Selector: g.Selector})
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+
+	before := g.payloads.Load()
+	timeout := g.firstPayloadTimeout()
+	watchdog := time.AfterFunc(timeout, func() {
+		if g.payloads.Load() == before {
+			g.Logger.Warn(fmt.Sprintf("no payload from %s within %s of opening the stream, reconnecting", g.URI, timeout))
+			cancel()
+		}
+	})
+	return syncClient, func() {
+		watchdog.Stop()
+		cancel()
+	}, nil
 }
 
 // notifyStale tells the runtime that this source is disconnected, so evaluations
@@ -195,7 +227,7 @@ func (g *Sync) notifyStale(ctx context.Context, dataSync chan<- sync.DataSync) {
 // caller
 func (g *Sync) connectWithRetry(
 	ctx context.Context,
-) (syncv1grpc.FlagSyncService_SyncFlagsClient, bool) {
+) (syncv1grpc.FlagSyncService_SyncFlagsClient, func(), bool) {
 	var iteration int
 
 	for {
@@ -213,25 +245,26 @@ func (g *Sync) connectWithRetry(
 			break
 		case <-ctx.Done():
 			// context done means we shall exit
-			return nil, false
+			return nil, nil, false
 		}
 
 		g.Logger.Warn(fmt.Sprintf("connection re-establishment attempt in-progress for grpc target: %s", g.URI))
 
-		syncClient, err := g.client.SyncFlags(g.contextWithHeaders(ctx), &v1.SyncFlagsRequest{ProviderId: g.ProviderID, Selector: g.Selector})
+		syncClient, stop, err := g.openStream(ctx)
 		if err != nil {
 			g.Logger.Debug(fmt.Sprintf("error opening service client: %s", err.Error()))
 			continue
 		}
 
 		g.Logger.Info(fmt.Sprintf("connection re-established with grpc target: %s", g.URI))
-		return syncClient, true
+		return syncClient, stop, true
 	}
 }
 
 // handleFlagSync wraps the stream listening and push updates through dataSync channel
+// Readiness latches on the first payload, not on the stream opening: an opened stream that never delivers flags must
+// not make the pod Ready. Once set it stays set, so a pod that loses its upstream keeps serving its cached flags.
 func (g *Sync) handleFlagSync(stream syncv1grpc.FlagSyncService_SyncFlagsClient, dataSync chan<- sync.DataSync) error {
-	g.ready.Store(true)
 	defer g.markDisconnected()
 
 	for {
@@ -239,6 +272,8 @@ func (g *Sync) handleFlagSync(stream syncv1grpc.FlagSyncService_SyncFlagsClient,
 		if err != nil {
 			return fmt.Errorf("error receiving payload from stream: %w", err)
 		}
+		g.payloads.Add(1)
+		g.ready.Store(true)
 
 		dataSync <- sync.DataSync{
 			FlagData:           data.FlagConfiguration,

@@ -640,7 +640,10 @@ func Test_ConnectWithRetry(t *testing.T) {
 
 	// start connection retry attempts
 	go func() {
-		client, ok := grpcSync.connectWithRetry(tCtx)
+		client, stop, ok := grpcSync.connectWithRetry(tCtx)
+		if ok {
+			t.Cleanup(stop)
+		}
 		if !ok {
 			clientChan <- nil
 		}
@@ -836,6 +839,91 @@ func Test_SyncRetriesFailedInitialConnection(t *testing.T) {
 				t.Errorf("expected a retry after the failed first call, got %d call(s)", got)
 			}
 			return
+		}
+	}
+}
+
+// silentServer opens every SyncFlags stream and never sends on it, like a wedged upstream connection.
+type silentServer struct {
+	syncv1grpc.UnimplementedFlagSyncServiceServer
+	calls atomic.Int32
+}
+
+func (s *silentServer) SyncFlags(_ *v1.SyncFlagsRequest, stream syncv1grpc.FlagSyncService_SyncFlagsServer) error {
+	s.calls.Add(1)
+	<-stream.Context().Done()
+	return nil
+}
+
+// Test_SyncSilentStreamIsNotReadyAndReconnects reproduces ENG-19176: a stream that opens but never delivers a
+// payload must not make the sync ready, and must be abandoned and reopened rather than waited on forever.
+func Test_SyncSilentStreamIsNotReadyAndReconnects(t *testing.T) {
+	bufListener := bufconn.Listen(1)
+	srv := &silentServer{}
+	server := grpc.NewServer()
+	syncv1grpc.RegisterFlagSyncServiceServer(server, srv)
+	go func() { _ = server.Serve(bufListener) }()
+	t.Cleanup(server.Stop)
+
+	clientConn, err := grpc.NewClient("passthrough:///local",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return bufListener.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+
+	grpcSync := Sync{
+		Logger:              logger.NewLogger(nil, false),
+		client:              syncv1grpc.NewFlagSyncServiceClient(clientConn),
+		FirstPayloadTimeout: 100 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	syncChan := make(chan sync.DataSync, 16)
+	go func() { _ = grpcSync.Sync(ctx, syncChan) }()
+
+	// The first retry backs off backOffBase^1 seconds.
+	require.Eventually(t, func() bool { return srv.calls.Load() >= 2 }, 10*time.Second, 50*time.Millisecond,
+		"a silent stream must be cancelled and reopened")
+	require.False(t, grpcSync.IsReady(), "a sync that never received a payload must not be ready")
+}
+
+// Test_SyncStaysReadyAfterStreamDrops validates that once a payload arrived, losing the stream keeps the sync ready,
+// so a pod keeps serving its cached flags during an upstream outage.
+func Test_SyncStaysReadyAfterStreamDrops(t *testing.T) {
+	bufListener := bufconn.Listen(1)
+	// bufferedServer sends its payloads and then ends the stream.
+	bServer := bufferedServer{listener: bufListener, mockResponses: []serverPayload{{flags: "{}"}}}
+	go serve(&bServer)
+
+	clientConn, err := grpc.NewClient("passthrough:///local",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return bufListener.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+
+	grpcSync := Sync{Logger: logger.NewLogger(nil, false), client: syncv1grpc.NewFlagSyncServiceClient(clientConn)}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	syncChan := make(chan sync.DataSync, 16)
+	go func() { _ = grpcSync.Sync(ctx, syncChan) }()
+
+	sawPayload := false
+	for {
+		select {
+		case data := <-syncChan:
+			if !data.Stale {
+				sawPayload = true
+				continue
+			}
+			require.True(t, sawPayload, "stale notification before any payload")
+			require.True(t, grpcSync.IsReady(), "a sync must stay ready after its established stream drops")
+			return
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the stream to drop")
 		}
 	}
 }
