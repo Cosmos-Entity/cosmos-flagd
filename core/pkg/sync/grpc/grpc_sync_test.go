@@ -889,6 +889,117 @@ func Test_SyncSilentStreamIsNotReadyAndReconnects(t *testing.T) {
 	require.False(t, grpcSync.IsReady(), "a sync that never received a payload must not be ready")
 }
 
+// goesSilentServer sends one payload on every SyncFlags stream and then holds it open without sending again, like an
+// upstream that was lost behind a connection nobody closed.
+type goesSilentServer struct {
+	syncv1grpc.UnimplementedFlagSyncServiceServer
+	calls atomic.Int32
+}
+
+func (s *goesSilentServer) SyncFlags(_ *v1.SyncFlagsRequest, stream syncv1grpc.FlagSyncService_SyncFlagsServer) error {
+	s.calls.Add(1)
+	if err := stream.Send(&v1.SyncFlagsResponse{FlagConfiguration: "{}"}); err != nil {
+		return err
+	}
+	<-stream.Context().Done()
+	return nil
+}
+
+// Test_SyncEstablishedStreamThatGoesSilentReconnects reproduces ENG-19646: a stream that delivered a payload and then
+// fell silent must be abandoned and reopened after IdleTimeout, rather than waited on forever while the pod serves its
+// last document, and the sync must stay ready meanwhile.
+func Test_SyncEstablishedStreamThatGoesSilentReconnects(t *testing.T) {
+	bufListener := bufconn.Listen(1)
+	srv := &goesSilentServer{}
+	server := grpc.NewServer()
+	syncv1grpc.RegisterFlagSyncServiceServer(server, srv)
+	go func() { _ = server.Serve(bufListener) }()
+	t.Cleanup(server.Stop)
+
+	clientConn, err := grpc.NewClient("passthrough:///local",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return bufListener.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+
+	grpcSync := Sync{
+		Logger: logger.NewLogger(nil, false),
+		client: syncv1grpc.NewFlagSyncServiceClient(clientConn),
+		// Short, so the first check comes soon; it then measures idleness from the payload.
+		FirstPayloadTimeout: 100 * time.Millisecond,
+		IdleTimeout:         200 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	syncChan := make(chan sync.DataSync, 16)
+	go func() { _ = grpcSync.Sync(ctx, syncChan) }()
+
+	require.Eventually(t, grpcSync.IsReady, 5*time.Second, 10*time.Millisecond, "the first payload must make the sync ready")
+	// The first retry backs off backOffBase^1 seconds.
+	require.Eventually(t, func() bool { return srv.calls.Load() >= 2 }, 10*time.Second, 50*time.Millisecond,
+		"an established stream that goes silent must be cancelled and reopened")
+	require.True(t, grpcSync.IsReady(), "a sync must stay ready while it redials a silent stream")
+}
+
+// Test_SyncStreamDeliveringPayloadsIsNotCut validates that the idle watchdog leaves a stream alone while payloads keep
+// arriving within IdleTimeout of each other.
+func Test_SyncStreamDeliveringPayloadsIsNotCut(t *testing.T) {
+	bufListener := bufconn.Listen(1)
+	srv := &tickingServer{every: 50 * time.Millisecond}
+	server := grpc.NewServer()
+	syncv1grpc.RegisterFlagSyncServiceServer(server, srv)
+	go func() { _ = server.Serve(bufListener) }()
+	t.Cleanup(server.Stop)
+
+	clientConn, err := grpc.NewClient("passthrough:///local",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return bufListener.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+
+	grpcSync := Sync{
+		Logger:              logger.NewLogger(nil, false),
+		client:              syncv1grpc.NewFlagSyncServiceClient(clientConn),
+		FirstPayloadTimeout: 100 * time.Millisecond,
+		IdleTimeout:         300 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	syncChan := make(chan sync.DataSync, 1024)
+	go func() { _ = grpcSync.Sync(ctx, syncChan) }()
+
+	// Several idle timeouts' worth of steady payloads.
+	time.Sleep(1500 * time.Millisecond)
+	require.Equal(t, int32(1), srv.calls.Load(), "a stream that keeps delivering payloads must not be reopened")
+}
+
+// tickingServer sends a payload on every SyncFlags stream at a fixed interval until the client goes away.
+type tickingServer struct {
+	syncv1grpc.UnimplementedFlagSyncServiceServer
+	every time.Duration
+	calls atomic.Int32
+}
+
+func (s *tickingServer) SyncFlags(_ *v1.SyncFlagsRequest, stream syncv1grpc.FlagSyncService_SyncFlagsServer) error {
+	s.calls.Add(1)
+	ticker := time.NewTicker(s.every)
+	defer ticker.Stop()
+	for {
+		if err := stream.Send(&v1.SyncFlagsResponse{FlagConfiguration: "{}"}); err != nil {
+			return err
+		}
+		select {
+		case <-stream.Context().Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
 // Test_SyncStaysReadyAfterStreamDrops validates that once a payload arrived, losing the stream keeps the sync ready,
 // so a pod keeps serving its cached flags during an upstream outage.
 func Test_SyncStaysReadyAfterStreamDrops(t *testing.T) {

@@ -36,6 +36,13 @@ const (
 	// can open without error and then never deliver anything (a wedged connection through the mesh or load balancer);
 	// without this bound stream.Recv() blocks forever and the retry loop never runs.
 	defaultFirstPayloadTimeout = 10 * time.Second
+
+	// defaultIdleTimeout bounds how long an established stream may stay silent between payloads. The Cosmos sync
+	// source resends the unchanged document as a keepalive at least every 240s, and its relay redials a silent upstream
+	// after 280s, so a stream silent for longer has lost its upstream without being closed (a half-dead connection
+	// through the mesh or load balancer, ENG-19646). Without this bound stream.Recv() blocks forever and the pod
+	// serves the last document it got while reporting itself connected.
+	defaultIdleTimeout = 330 * time.Second
 )
 
 // type aliases for interfaces required by this component - needed for mock generation with gomock
@@ -61,12 +68,16 @@ type Sync struct {
 	Headers                 map[string]string
 	// FirstPayloadTimeout overrides defaultFirstPayloadTimeout when positive.
 	FirstPayloadTimeout time.Duration
+	// IdleTimeout overrides defaultIdleTimeout when positive.
+	IdleTimeout time.Duration
 
 	client            FlagSyncServiceClient
 	ready             atomic.Bool
 	disconnectedSince atomic.Pointer[time.Time]
 	// payloads counts payloads received from any stream; the first-payload watchdog compares against it.
 	payloads atomic.Uint64
+	// lastPayload is the time, in Unix nanoseconds, the latest payload arrived; the idle watchdog measures from it.
+	lastPayload atomic.Int64
 }
 
 func (g *Sync) Init(_ context.Context) error {
@@ -185,9 +196,17 @@ func (g *Sync) firstPayloadTimeout() time.Duration {
 	return defaultFirstPayloadTimeout
 }
 
-// openStream opens a SyncFlags stream under its own context and arms a watchdog that cancels the stream if it
-// delivers no payload within firstPayloadTimeout. Cancelling makes the blocked Recv return an error, so the caller
-// falls through to connectWithRetry. The returned stop func releases the stream and must be called once it ends.
+func (g *Sync) idleTimeout() time.Duration {
+	if g.IdleTimeout > 0 {
+		return g.IdleTimeout
+	}
+	return defaultIdleTimeout
+}
+
+// openStream opens a SyncFlags stream under its own context and arms a watchdog that cancels the stream when it goes
+// silent: no first payload within firstPayloadTimeout, then no further payload within idleTimeout of the previous one.
+// Cancelling makes the blocked Recv return an error, so the caller falls through to connectWithRetry. The returned
+// stop func releases the stream and must be called once it ends.
 func (g *Sync) openStream(ctx context.Context) (syncv1grpc.FlagSyncService_SyncFlagsClient, func(), error) {
 	streamCtx, cancel := context.WithCancel(g.contextWithHeaders(ctx))
 	syncClient, err := g.client.SyncFlags(streamCtx, &v1.SyncFlagsRequest{ProviderId: g.ProviderID, Selector: g.Selector})
@@ -197,14 +216,30 @@ func (g *Sync) openStream(ctx context.Context) (syncv1grpc.FlagSyncService_SyncF
 	}
 
 	before := g.payloads.Load()
-	timeout := g.firstPayloadTimeout()
-	watchdog := time.AfterFunc(timeout, func() {
-		if g.payloads.Load() == before {
-			g.Logger.Warn(fmt.Sprintf("no payload from %s within %s of opening the stream, reconnecting", g.URI, timeout))
-			cancel()
+	first := g.firstPayloadTimeout()
+	idle := g.idleTimeout()
+	var stopped atomic.Bool
+	var watchdog *time.Timer
+	watchdog = time.AfterFunc(math.MaxInt64, func() {
+		if stopped.Load() {
+			return
 		}
+		if g.payloads.Load() == before {
+			g.Logger.Warn(fmt.Sprintf("no payload from %s within %s of opening the stream, reconnecting", g.URI, first))
+			cancel()
+			return
+		}
+		silent := time.Since(time.Unix(0, g.lastPayload.Load()))
+		if silent >= idle {
+			g.Logger.Warn(fmt.Sprintf("no payload from %s for %s on an open stream, reconnecting", g.URI, silent.Round(time.Second)))
+			cancel()
+			return
+		}
+		watchdog.Reset(idle - silent)
 	})
+	watchdog.Reset(first)
 	return syncClient, func() {
+		stopped.Store(true)
 		watchdog.Stop()
 		cancel()
 	}, nil
@@ -272,6 +307,7 @@ func (g *Sync) handleFlagSync(stream syncv1grpc.FlagSyncService_SyncFlagsClient,
 		if err != nil {
 			return fmt.Errorf("error receiving payload from stream: %w", err)
 		}
+		g.lastPayload.Store(time.Now().UnixNano())
 		g.payloads.Add(1)
 		g.ready.Store(true)
 
