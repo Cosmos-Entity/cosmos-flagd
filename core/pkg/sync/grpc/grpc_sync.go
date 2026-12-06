@@ -45,6 +45,9 @@ const (
 	defaultIdleTimeout = 330 * time.Second
 )
 
+// monoEpoch anchors monotonic payload timestamps: time.Since on it never moves with the wall clock.
+var monoEpoch = time.Now()
+
 // type aliases for interfaces required by this component - needed for mock generation with gomock
 
 type FlagSyncServiceClient interface {
@@ -76,7 +79,8 @@ type Sync struct {
 	disconnectedSince atomic.Pointer[time.Time]
 	// payloads counts payloads received from any stream; the first-payload watchdog compares against it.
 	payloads atomic.Uint64
-	// lastPayload is the time, in Unix nanoseconds, the latest payload arrived; the idle watchdog measures from it.
+	// lastPayload is when the latest payload arrived, as a monotonic offset from monoEpoch; the idle watchdog
+	// measures from it, so a wall-clock step cannot hide or fake a silent stream.
 	lastPayload atomic.Int64
 }
 
@@ -229,7 +233,7 @@ func (g *Sync) openStream(ctx context.Context) (syncv1grpc.FlagSyncService_SyncF
 			cancel()
 			return
 		}
-		silent := time.Since(time.Unix(0, g.lastPayload.Load()))
+		silent := time.Since(monoEpoch) - time.Duration(g.lastPayload.Load())
 		if silent >= idle {
 			g.Logger.Warn(fmt.Sprintf("no payload from %s for %s on an open stream, reconnecting", g.URI, silent.Round(time.Second)))
 			cancel()
@@ -307,7 +311,7 @@ func (g *Sync) handleFlagSync(stream syncv1grpc.FlagSyncService_SyncFlagsClient,
 		if err != nil {
 			return fmt.Errorf("error receiving payload from stream: %w", err)
 		}
-		g.lastPayload.Store(time.Now().UnixNano())
+		g.lastPayload.Store(int64(time.Since(monoEpoch)))
 		g.payloads.Add(1)
 		g.ready.Store(true)
 
