@@ -15,6 +15,7 @@ import (
 	_ "github.com/open-feature/flagd/core/pkg/sync/grpc/nameresolvers" // initialize custom resolvers e.g. envoy.Init()
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -43,6 +44,16 @@ const (
 	// through the mesh or load balancer, ENG-19646). Without this bound stream.Recv() blocks forever and the pod
 	// serves the last document it got while reporting itself connected.
 	defaultIdleTimeout = 330 * time.Second
+
+	// defaultKeepaliveTime and defaultKeepaliveTimeout set the HTTP/2 pings the client sends on its connection: one
+	// after defaultKeepaliveTime without frames, and the connection is closed when no ack arrives within
+	// defaultKeepaliveTimeout. A blackholed path (ENG-19646: a connection cut upstream but never closed toward the
+	// pod) then fails in about 80s instead of waiting for the idle watchdog or the kernel's 2h TCP keepalive. Pings
+	// prove only that the first HTTP/2 hop (the mgmt gateway's Envoy) answers, not that the source still sends
+	// documents, so the idle watchdog stays. A gRPC-Go server as the first hop would need its keepalive
+	// EnforcementPolicy.MinTime at or below defaultKeepaliveTime, or it answers with GOAWAY too_many_pings.
+	defaultKeepaliveTime    = 60 * time.Second
+	defaultKeepaliveTimeout = 20 * time.Second
 )
 
 // monoEpoch anchors monotonic payload timestamps: time.Since on it never moves with the wall clock.
@@ -73,6 +84,10 @@ type Sync struct {
 	FirstPayloadTimeout time.Duration
 	// IdleTimeout overrides defaultIdleTimeout when positive.
 	IdleTimeout time.Duration
+	// KeepaliveTime overrides defaultKeepaliveTime when positive. gRPC raises anything under 10s to 10s.
+	KeepaliveTime time.Duration
+	// KeepaliveTimeout overrides defaultKeepaliveTimeout when positive.
+	KeepaliveTimeout time.Duration
 
 	client            FlagSyncServiceClient
 	ready             atomic.Bool
@@ -88,9 +103,11 @@ func (g *Sync) Init(_ context.Context) error {
 	var rpcCon *grpc.ClientConn // Reusable client connection
 	var err error
 
+	// Keepalive comes first so that an override supplying its own keepalive parameters wins.
+	dialOptions := []grpc.DialOption{grpc.WithKeepaliveParams(g.keepaliveParams())}
 	if len(g.GrpcDialOptionsOverride) > 0 {
 		g.Logger.Debug("GRPC DialOptions override provided")
-		rpcCon, err = grpc.NewClient(g.URI, g.GrpcDialOptionsOverride...)
+		dialOptions = append(dialOptions, g.GrpcDialOptionsOverride...)
 	} else {
 		var tCredentials credentials.TransportCredentials
 		tCredentials, err = g.CredentialBuilder.Build(g.Secure, g.CertPath)
@@ -99,16 +116,15 @@ func (g *Sync) Init(_ context.Context) error {
 			g.Logger.Error(err.Error())
 			return err
 		}
+		dialOptions = append(dialOptions, grpc.WithTransportCredentials(tCredentials))
 
 		// Set MaxMsgSize if passed
 		if g.MaxMsgSize > 0 {
 			g.Logger.Info(fmt.Sprintf("setting max receive message size %d bytes default 4MB", g.MaxMsgSize))
-			dialOptions := grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(g.MaxMsgSize))
-			rpcCon, err = grpc.NewClient(g.URI, grpc.WithTransportCredentials(tCredentials), dialOptions)
-		} else {
-			rpcCon, err = grpc.NewClient(g.URI, grpc.WithTransportCredentials(tCredentials))
+			dialOptions = append(dialOptions, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(g.MaxMsgSize)))
 		}
 	}
+	rpcCon, err = grpc.NewClient(g.URI, dialOptions...)
 
 	if err != nil {
 		err := fmt.Errorf("error initiating grpc client connection: %w", err)
@@ -191,6 +207,23 @@ func (g *Sync) Sync(ctx context.Context, dataSync chan<- sync.DataSync) error {
 			return nil
 		}
 	}
+}
+
+// keepaliveParams pings the connection while it is idle, with or without an open stream, so a blackholed path is
+// closed within about KeepaliveTime+KeepaliveTimeout and the retry loop redials.
+func (g *Sync) keepaliveParams() keepalive.ClientParameters {
+	params := keepalive.ClientParameters{
+		Time:                defaultKeepaliveTime,
+		Timeout:             defaultKeepaliveTimeout,
+		PermitWithoutStream: true,
+	}
+	if g.KeepaliveTime > 0 {
+		params.Time = g.KeepaliveTime
+	}
+	if g.KeepaliveTimeout > 0 {
+		params.Timeout = g.KeepaliveTimeout
+	}
+	return params
 }
 
 func (g *Sync) firstPayloadTimeout() time.Duration {

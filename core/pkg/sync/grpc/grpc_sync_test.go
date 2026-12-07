@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
@@ -941,6 +942,127 @@ func Test_SyncEstablishedStreamThatGoesSilentReconnects(t *testing.T) {
 	require.Eventually(t, func() bool { return srv.calls.Load() >= 2 }, 10*time.Second, 50*time.Millisecond,
 		"an established stream that goes silent must be cancelled and reopened")
 	require.True(t, grpcSync.IsReady(), "a sync must stay ready while it redials a silent stream")
+}
+
+// blackholeConn wraps a connection that can be cut without being closed, like a path through the mesh that drops
+// every packet (ENG-19651): once blackholed, writes vanish and reads block until the client closes the connection.
+type blackholeConn struct {
+	net.Conn
+	cut    chan struct{}
+	closed chan struct{}
+	once   stdsync.Once
+	close  stdsync.Once
+}
+
+func newBlackholeConn(conn net.Conn) *blackholeConn {
+	return &blackholeConn{Conn: conn, cut: make(chan struct{}), closed: make(chan struct{})}
+}
+
+func (c *blackholeConn) blackhole() { c.once.Do(func() { close(c.cut) }) }
+
+func (c *blackholeConn) Read(p []byte) (int, error) {
+	select {
+	case <-c.cut:
+		<-c.closed
+		return 0, net.ErrClosed
+	default:
+	}
+	// A read already in flight keeps waiting on the wrapped connection, which stays open, so it never returns.
+	return c.Conn.Read(p)
+}
+
+func (c *blackholeConn) Write(p []byte) (int, error) {
+	select {
+	case <-c.cut:
+		return len(p), nil
+	default:
+		return c.Conn.Write(p)
+	}
+}
+
+func (c *blackholeConn) Close() error {
+	c.close.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// keepaliveSync starts a server that sends one payload per stream and then waits, and a Sync dialled through Init with
+// the given keepalive. It returns the server, the Sync and the first connection the client opened.
+func keepaliveSync(t *testing.T, keepaliveTime time.Duration) (*goesSilentServer, *Sync, <-chan *blackholeConn) {
+	t.Helper()
+	bufListener := bufconn.Listen(1)
+	srv := &goesSilentServer{}
+	// The server must allow the client's ping rate, or it answers with GOAWAY too_many_pings.
+	server := grpc.NewServer(grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+		MinTime:             time.Second,
+		PermitWithoutStream: true,
+	}))
+	syncv1grpc.RegisterFlagSyncServiceServer(server, srv)
+	go func() { _ = server.Serve(bufListener) }()
+	t.Cleanup(server.Stop)
+
+	conns := make(chan *blackholeConn, 8)
+	grpcSync := &Sync{
+		URI:    "passthrough:///local",
+		Logger: logger.NewLogger(nil, false),
+		GrpcDialOptionsOverride: []grpc.DialOption{
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				conn, err := bufListener.DialContext(ctx)
+				if err != nil {
+					return nil, err
+				}
+				wrapped := newBlackholeConn(conn)
+				conns <- wrapped
+				return wrapped, nil
+			}),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+		FirstPayloadTimeout: time.Second,
+		// Far longer than the test, so only the keepalive can notice a dead path.
+		IdleTimeout:      time.Hour,
+		KeepaliveTime:    keepaliveTime,
+		KeepaliveTimeout: time.Second,
+	}
+	require.NoError(t, grpcSync.Init(context.Background()))
+	return srv, grpcSync, conns
+}
+
+// Test_SyncKeepaliveRedialsABlackholedConnection covers ENG-19652: a connection that stops carrying packets without
+// being closed is detected by HTTP/2 keepalive pings and redialled, long before the idle watchdog would act. gRPC
+// raises a keepalive time under 10s to 10s, so this test takes about 15s.
+func Test_SyncKeepaliveRedialsABlackholedConnection(t *testing.T) {
+	t.Parallel()
+	srv, grpcSync, conns := keepaliveSync(t, 10*time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	syncChan := make(chan sync.DataSync, 16)
+	go func() { _ = grpcSync.Sync(ctx, syncChan) }()
+
+	require.Eventually(t, grpcSync.IsReady, 5*time.Second, 10*time.Millisecond, "the first payload must make the sync ready")
+	first := <-conns
+	first.blackhole()
+
+	// Keepalive time (10s) + timeout (1s) + the first retry's back off (backOffBase^1 seconds).
+	require.Eventually(t, func() bool { return srv.calls.Load() >= 2 }, 30*time.Second, 100*time.Millisecond,
+		"a blackholed connection must be closed by keepalive and the stream reopened")
+	require.True(t, grpcSync.IsReady(), "a sync must stay ready while it redials")
+}
+
+// Test_SyncKeepaliveLeavesAHealthyIdleStreamAlone validates that pings answered by the server do not cut a stream that
+// is idle between payloads.
+func Test_SyncKeepaliveLeavesAHealthyIdleStreamAlone(t *testing.T) {
+	t.Parallel()
+	srv, grpcSync, _ := keepaliveSync(t, 10*time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	syncChan := make(chan sync.DataSync, 16)
+	go func() { _ = grpcSync.Sync(ctx, syncChan) }()
+
+	require.Eventually(t, grpcSync.IsReady, 5*time.Second, 10*time.Millisecond, "the first payload must make the sync ready")
+	// Past the first ping and its timeout.
+	time.Sleep(13 * time.Second)
+	require.Equal(t, int32(1), srv.calls.Load(), "an idle stream whose pings are answered must not be reopened")
 }
 
 // Test_SyncStreamDeliveringPayloadsIsNotCut validates that the idle watchdog leaves a stream alone while payloads keep
