@@ -38,6 +38,8 @@ type Configuration struct {
 	StreamDeadline             time.Duration
 	MaxRequestHeaderBytes      int64
 	MaxRequestBodyBytes        int64
+	// ServedDocuments, when set, is listed at GET /cosmos/sync on the management port.
+	ServedDocuments func() any
 }
 
 /*

@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -284,6 +285,22 @@ func (s *ConnectService) startMetricsServer(ctx context.Context, svcConf service
 		}
 	}))
 	mux.Handle("/metrics", promhttp.Handler())
+	// cosmos: the hash of the document each sync source last had applied, so a
+	// probe can tell a replica that serves an old or rejected document (ENG-19649).
+	mux.Handle("/cosmos/sync", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var documents any = []any{}
+		if svcConf.ServedDocuments != nil {
+			documents = svcConf.ServedDocuments()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{"sources": documents}); err != nil {
+			s.logger.Warn(fmt.Sprintf("could not write /cosmos/sync: %v", err))
+		}
+	}))
 
 	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		// if this is 'application/grpc' and HTTP2, handle with gRPC, otherwise HTTP.

@@ -97,6 +97,7 @@ func FromConfig(logger *logger.Logger, version string, config Config) (*Runtime,
 	// from their (retained) flags can be reported with model.StaleReason.
 	// Declared before the `store` variable below, which shadows the package name.
 	sourceState := store.NewSourceState()
+	servedDocuments := store.NewServedDocuments()
 
 	// build flag store, collect flag sources & fill sources details
 	store, err := store.NewStore(logger, sources)
@@ -187,8 +188,9 @@ func FromConfig(logger *logger.Logger, version string, config Config) (*Runtime,
 			MaxRequestBodyBytes:        config.MaxRequestBodyBytes,
 			MaxRequestHeaderBytes:      config.MaxRequestHeaderBytes,
 		},
-		Syncs:       iSyncs,
-		SourceState: sourceState,
+		Syncs:           iSyncs,
+		SourceState:     sourceState,
+		ServedDocuments: servedDocuments,
 	}, nil
 }
 

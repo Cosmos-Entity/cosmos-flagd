@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	msync "sync"
 	"syscall"
+	"time"
 
 	"github.com/open-feature/flagd/core/pkg/evaluator"
 	"github.com/open-feature/flagd/core/pkg/logger"
@@ -30,6 +31,9 @@ type Runtime struct {
 	// SourceState is optional; when nil, sync disconnections are logged but no
 	// evaluation is reported stale.
 	SourceState *store.SourceState
+	// ServedDocuments is optional; when set, the hash of each source's applied
+	// document is recorded and listed on the management port at /cosmos/sync.
+	ServedDocuments *store.ServedDocuments
 
 	mu msync.Mutex
 }
@@ -86,6 +90,9 @@ func (r *Runtime) Start() error {
 	g.Go(func() error {
 		// Readiness probe rely on the runtime
 		r.ServiceConfig.ReadinessProbe = r.isReady
+		if r.ServedDocuments != nil {
+			r.ServiceConfig.ServedDocuments = func() any { return r.ServedDocuments.List() }
+		}
 		if err := r.EvaluationService.Serve(gCtx, r.ServiceConfig); err != nil {
 			return fmt.Errorf("error returned from serving flag evaluation service: %w", err)
 		}
@@ -149,6 +156,9 @@ func (r *Runtime) updateAndEmit(payload sync.DataSync) {
 		r.Logger.Error(fmt.Sprintf("error setting state: %v", err))
 		return
 	}
+	// Recorded only after SetState succeeded: a rejected payload leaves the
+	// previous document, and so the previous hash, in place.
+	r.ServedDocuments.Accepted(payload.Source, payload.FlagData, time.Now())
 	// A successful payload means the source is reachable again.
 	r.SourceState.SetStale(payload.Source, false)
 	r.SyncService.Emit(payload.Source)
