@@ -82,6 +82,11 @@ type Sync struct {
 	// lastPayload is when the latest payload arrived, as a monotonic offset from monoEpoch; the idle watchdog
 	// measures from it, so a wall-clock step cannot hide or fake a silent stream.
 	lastPayload atomic.Int64
+	// syncStarted is when the sync state was first registered, on the same clock; payload age counts from it until
+	// the first payload arrives.
+	syncStarted atomic.Int64
+	// watchdogReconnects counts a watchdog-cancelled stream by reason; nil until the sync state is registered.
+	watchdogReconnects atomic.Pointer[func(reason string)]
 }
 
 func (g *Sync) Init(_ context.Context) error {
@@ -230,12 +235,14 @@ func (g *Sync) openStream(ctx context.Context) (syncv1grpc.FlagSyncService_SyncF
 		}
 		if g.payloads.Load() == before {
 			g.Logger.Warn(fmt.Sprintf("no payload from %s within %s of opening the stream, reconnecting", g.URI, first))
+			g.countWatchdogReconnect(reconnectReasonFirstPayload)
 			cancel()
 			return
 		}
 		silent := time.Since(monoEpoch) - time.Duration(g.lastPayload.Load())
 		if silent >= idle {
 			g.Logger.Warn(fmt.Sprintf("no payload from %s for %s on an open stream, reconnecting", g.URI, silent.Round(time.Second)))
+			g.countWatchdogReconnect(reconnectReasonIdle)
 			cancel()
 			return
 		}
