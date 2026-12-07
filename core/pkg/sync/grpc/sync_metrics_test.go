@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/open-feature/flagd/core/pkg/sync"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	msdk "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc"
@@ -225,4 +227,39 @@ func TestSyncWatchdogReconnectIsCounted(t *testing.T) {
 		}
 	}
 	require.Equal(t, map[string]int64{reconnectReasonIdle: 1}, counts)
+}
+
+// refusingMeter fails to create the instruments added for ENG-19648.
+type refusingMeter struct{ metric.Meter }
+
+func (m refusingMeter) Float64ObservableGauge(name string, options ...metric.Float64ObservableGaugeOption) (metric.Float64ObservableGauge, error) {
+	if name == syncPayloadAgeSeconds {
+		return nil, errors.New("refused")
+	}
+	return m.Meter.Float64ObservableGauge(name, options...)
+}
+
+func (m refusingMeter) Int64Counter(name string, options ...metric.Int64CounterOption) (metric.Int64Counter, error) {
+	if name == syncWatchdogReconnects {
+		return nil, errors.New("refused")
+	}
+	return m.Meter.Int64Counter(name, options...)
+}
+
+// TestSyncDisconnectionGaugeSurvivesNewInstrumentFailures keeps the existing gauge when the added ones cannot register.
+func TestSyncDisconnectionGaugeSurvivesNewInstrumentFailures(t *testing.T) {
+	reader := msdk.NewManualReader()
+	provider := msdk.NewMeterProvider(msdk.WithReader(reader))
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	g := &Sync{URI: "sync.example:8015", Logger: logger.NewLogger(nil, false)}
+	start := time.Now()
+	g.disconnectedSince.Store(&start)
+	unregister := g.registerSyncState(refusingMeter{provider.Meter("test")}, func() time.Time { return start.Add(time.Minute) })
+	t.Cleanup(unregister)
+
+	points := collectSyncGauges(t, reader)
+	require.Len(t, points, 1)
+	require.Equal(t, 60.0, points[0].Value)
+	require.Empty(t, collectFloatGauge(t, reader, syncPayloadAgeSeconds))
+	g.countWatchdogReconnect(reconnectReasonIdle) // no counter registered: must not panic
 }

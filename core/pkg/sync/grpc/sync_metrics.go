@@ -72,33 +72,39 @@ func (g *Sync) registerSyncState(meter metric.Meter, now func() time.Time) func(
 		otel.Handle(err)
 		return func() {}
 	}
+	// The payload-age gauge and the reconnect counter are additions: if either fails to register, report it and keep
+	// the disconnection gauge rather than dropping every sync metric.
+	instruments := []metric.Observable{gauge}
 	age, err := meter.Float64ObservableGauge(syncPayloadAgeSeconds,
 		metric.WithUnit("s"),
 		metric.WithDescription("Time since the latest payload from the upstream sync source, connected or not."))
 	if err != nil {
 		otel.Handle(err)
-		return func() {}
+		age = nil
+	} else {
+		instruments = append(instruments, age)
 	}
-	reconnects, err := meter.Int64Counter(syncWatchdogReconnects,
-		metric.WithDescription("Sync streams the watchdog cancelled because no payload arrived in time."))
-	if err != nil {
+	if reconnects, err := meter.Int64Counter(syncWatchdogReconnects,
+		metric.WithDescription("Sync streams the watchdog cancelled because no payload arrived in time.")); err != nil {
 		otel.Handle(err)
-		return func() {}
+	} else {
+		count := func(reason string) {
+			reconnects.Add(context.Background(), 1, metric.WithAttributes(
+				attribute.String("replica", replica),
+				attribute.String("sync_source", g.URI),
+				attribute.String("reason", reason),
+			))
+		}
+		g.watchdogReconnects.Store(&count)
 	}
-	count := func(reason string) {
-		reconnects.Add(context.Background(), 1, metric.WithAttributes(
-			attribute.String("replica", replica),
-			attribute.String("sync_source", g.URI),
-			attribute.String("reason", reason),
-		))
-	}
-	g.watchdogReconnects.Store(&count)
 	registration, err := meter.RegisterCallback(func(_ context.Context, observer metric.Observer) error {
 		at := now()
 		observer.ObserveFloat64(gauge, g.disconnectedSeconds(at), attrs)
-		observer.ObserveFloat64(age, g.payloadAgeSeconds(at), attrs)
+		if age != nil {
+			observer.ObserveFloat64(age, g.payloadAgeSeconds(at), attrs)
+		}
 		return nil
-	}, gauge, age)
+	}, instruments...)
 	if err != nil {
 		otel.Handle(err)
 		return func() {}
