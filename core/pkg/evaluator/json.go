@@ -208,7 +208,16 @@ func (je *Resolver) ResolveAllValues(ctx context.Context, reqID string, context 
 		if err != nil {
 			je.Logger.ErrorWithID(reqID, fmt.Sprintf("bulk evaluation: key: %s returned error: %s", flag.Key, err.Error()))
 		}
+		// The generation is the response's, reported once below rather than on every flag.
+		delete(metadata, GenerationMetadataKey)
 		values = append(values, NewAnyValue(value, variant, reason, flag.Key, metadata, err))
+	}
+
+	if generation, ok := lowestGeneration(allFlags); ok {
+		if flagSetMetadata == nil {
+			flagSetMetadata = model.Metadata{}
+		}
+		flagSetMetadata[GenerationMetadataKey] = generation
 	}
 
 	return values, flagSetMetadata, nil
